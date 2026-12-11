@@ -445,6 +445,9 @@ class SlurmRayClient(RayClient):
                 with contextlib.suppress(FileNotFoundError):
                     os.remove(port_file)
                     logger.info(f"SlurmRayClient: removed port file {port_file}")
+                    # Give workers time to notice the file removal and SIGTERM
+                    # their ray processes gracefully before killing the GCS.
+                    time.sleep(10)
         super().stop()
 
     # ------------------------------------------------------------------ #
@@ -498,10 +501,13 @@ class SlurmRayClient(RayClient):
         raise TimeoutError(msg)
 
     def _run_as_worker(self, head_ip: str) -> int:
-        """Start a Ray worker that connects to *head_ip* and block until the cluster is torn down.
+        """Start a Ray worker that connects to *head_ip* and block until the
+        cluster is torn down.
 
-        Returns the exit code of ``ray start --block`` so the caller can pass it to ``sys.exit``.
-        Exit code 0 means the cluster was torn down cleanly; non-zero indicates an error.
+        The worker polls the shared head-port file; when the head removes it
+        (SlurmRayClient.stop() does this *before* killing the GCS), the worker
+        terminates its own `ray start` process with SIGTERM, which Ray treats
+        as a graceful shutdown. Returns exit code 0.
         """
         ray_bin = _find_ray_binary()
         cmd = [
@@ -520,9 +526,35 @@ class SlurmRayClient(RayClient):
             cmd.extend(["--num-cpus", str(self.num_cpus)])
 
         logger.info(f"Ray worker starting: {' '.join(cmd)}")
-        result = subprocess.run(cmd, check=False)  # noqa: S603
-        logger.info(f"Ray worker exited with code {result.returncode}")
-        return result.returncode
+        proc = subprocess.Popen(cmd)  # noqa: S603
+
+        port_file = self._head_port_file(os.environ["SLURM_JOB_ID"])
+        shutdown_requested = False
+        while proc.poll() is None:
+            if not shutdown_requested and not os.path.exists(port_file):
+                # Head removed the port file => ordered shutdown in progress.
+                # SIGTERM to `ray start` is treated as graceful by Ray.
+                logger.info(
+                    "SlurmRayClient: head port file removed — sending SIGTERM "
+                    "to ray start for graceful shutdown"
+                )
+                shutdown_requested = True
+                proc.send_signal(signal.SIGTERM)
+            time.sleep(1)
+
+        result = proc.returncode
+        # `ray start --block` exits with code 1 when terminated by SIGTERM,
+        # even though the shutdown was graceful (drain completed, exit codes
+        # of monitored subprocesses are clean). If we initiated the shutdown
+        # via SIGTERM, translate that to success.
+        if shutdown_requested and result != 0:
+            logger.info(
+                f"Ray worker exited with code {result} after a SIGTERM-initiated "
+                "graceful shutdown; treating as success (exit 0)"
+            )
+            result = 0
+        logger.info(f"Ray worker exited with code {result}")
+        return result
 
     def _cleanup_local_ray(self) -> None:
         """Stop any stale Ray processes on the local node."""
